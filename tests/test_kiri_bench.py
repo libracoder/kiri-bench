@@ -87,3 +87,65 @@ class ReportTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def fake_summary(engine, run_ms, rate):
+    return {
+        "engine": engine,
+        "measurements": [
+            {"name": "cli.run", "failures": 0, "seconds": {"median": run_ms / 1000}},
+            {"name": "storage.bind.write", "failures": 0, "seconds": {"median": 1.0}, "value": {"median": rate}, "value_unit": "MB/s"},
+        ],
+    }
+
+
+class SeriesTests(unittest.TestCase):
+    def write(self, base, number, engine, run_ms, rate):
+        path = Path(base) / f"round-{number:02d}" / engine
+        path.mkdir(parents=True)
+        (path / "summary.json").write_text(json.dumps(fake_summary(engine, run_ms, rate)), encoding="utf-8")
+
+    def test_median_of_rounds_and_wins(self):
+        with tempfile.TemporaryDirectory() as base:
+            for number, (a, b) in enumerate([(10, 20), (12, 18), (30, 16)], start=1):
+                self.write(base, number, "kiri", a, 100)
+                self.write(base, number, "colima", b, 50)
+            # An unfinished round is left out of every figure.
+            self.write(base, 4, "kiri", 1, 1)
+            # A round where one engine stopped before a test: that test is
+            # left out of the round for every engine.
+            self.write(base, 5, "kiri", 1, 1)
+            short = Path(base) / "round-05" / "colima"
+            short.mkdir(parents=True)
+            partial = fake_summary("colima", 1000, 1)
+            partial["measurements"] = partial["measurements"][:1]
+            (short / "summary.json").write_text(json.dumps(partial), encoding="utf-8")
+            result = kiri_bench.series_report(Path(base), ["kiri", "colima"])
+            self.assertEqual(result["rounds_complete"], 4)
+            run = result["tests"]["cli.run"]
+            self.assertEqual(run["engines"]["kiri"]["rounds"], 4)
+            self.assertEqual(run["rounds_won"], {"kiri": 3, "colima": 1})
+            write = result["tests"]["storage.bind.write"]
+            self.assertTrue(write["higher_is_better"])
+            self.assertEqual(write["engines"]["kiri"]["rounds"], 3)
+            self.assertAlmostEqual(write["engines"]["kiri"]["median"], 100.0)
+            self.assertEqual(write["rounds_won"], {"kiri": 3, "colima": 0})
+            self.assertIn("4 complete rounds of 5 started", (Path(base) / "series.md").read_text(encoding="utf-8"))
+
+
+class BindDirTests(unittest.TestCase):
+    def test_bind_parent_defaults_to_home_cache(self):
+        ctx = argparse.Namespace(args=argparse.Namespace(bind_dir=None))
+        self.assertEqual(kiri_bench.bind_parent(ctx), str(Path.home() / ".cache" / "kiri-bench"))
+
+    def test_bind_write_fails_when_the_host_never_sees_the_file(self):
+        with tempfile.TemporaryDirectory() as directory, tempfile.TemporaryDirectory() as bind:
+            args = argparse.Namespace(engine="kiri", command=None, out=str(Path(directory) / "out"), label="test",
+                                      socket=None, storage_mb=1, io_runs=1, warmup=0, bind_dir=bind)
+            ctx = kiri_bench.RunContext(args)
+            ctx.call = lambda *a, **k: None   # the "engine" writes nothing to the host folder
+            ctx.pull = lambda image: None
+            kiri_bench.storage_suite(ctx)
+            write = next(m for m in ctx.measurements if m["name"] == "storage.bind.write")
+            self.assertEqual(write["status"], "fail")
+            self.assertIn("did not reach the host", write["samples"][0]["error"])

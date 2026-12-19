@@ -32,6 +32,13 @@ To select engines:
 ./kiri-bench matrix --quick --engines docker-desktop,kiri
 ```
 
+For a fair comparison, repeat it over many rounds with the engine order
+shuffled every round:
+
+```sh
+./kiri-bench series --engines docker-desktop,kiri --rounds 30 --settle-load 3
+```
+
 Engines run sequentially with identical options. Missing or stopped engines are
 skipped with a reason. The suite removes only resources in its own manifest; it
 does not prune, remove user images, kill daemon processes, or change host
