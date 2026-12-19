@@ -64,6 +64,24 @@ Matrix runs use identical options, skip missing or stopped engines, and write
 per-engine raw results plus `summary.json` and `report.md` in a new matrix
 results directory.
 
+One run is one sample of a noisy machine. To compare engines properly, repeat
+the comparison over many rounds:
+
+```sh
+./kiri-bench series --engines kiri,docker-desktop,orbstack,colima --rounds 30 --settle-load 3
+```
+
+Each round runs every engine once, in a new random order (`--seed` repeats an
+order). `--settle-load 3` waits before each engine until the one-minute load
+average is below 3. `--before` and `--after` run a shell command around each
+engine, with `{engine}` replaced by its name, for example to start that
+engine and stop the others so only one runs at a time. `--context
+engine=name` measures an engine through another Docker context. The series
+writes `round-NN/<engine>/` for every run, then `series.md` and `series.json`:
+for each test and engine, the median of the round medians with its 25th to
+75th percentile, and how many rounds each engine led. A test counts in a
+round only when every engine measured it in that round.
+
 ## Suites
 
 | Suite | What it checks and measures |
@@ -77,7 +95,10 @@ results directory.
 Use `--suite lifecycle,storage` to select categories. `--warmup`, `--runs`, `--io-runs`,
 `--parallel`, `--transfer-mb`, `--storage-mb`, `--net-seconds`,
 `--http-requests`, and `--density` change the workload. `--socket` selects the
-API socket. The API suite currently supports Unix sockets, not Windows named
+API socket. Bind-mount tests use a folder in `~/.cache/kiri-bench`, because
+some engines (Colima, Lima, Podman machine) share only the home folder with
+their VM; `--bind-dir` picks another, and the test fails if the file it
+writes does not reach the host. The API suite currently supports Unix sockets, not Windows named
 pipes.
 
 Every run creates a new directory such as `results/20261031T120000Z-kiri/`:
@@ -125,41 +146,54 @@ See [the framework and result schema](docs/RESULTS.md) and
 
 ## Published results
 
-### macOS — latest, 2026-11-03
+### macOS, latest: 2026-12-19
 
-Kiri, Docker Desktop, OrbStack and Colima on one Apple Silicon Mac, **every
-engine limited to 2 CPUs and 8 GB**, full run. Medians; lower is better for
-times, higher for rates. Kiri was measured on 3 November with the fix for the
-bug that broke its build and iperf3 tests; the other engines are the
-2 November run.
+Kiri 0.3.3, Docker Desktop 4.101.0, OrbStack 2.2.4 and Colima 0.10.3 on one
+Apple M2 Max Mac, **every engine limited to 2 CPUs and 8 GB**, one engine
+running at a time. 30 rounds of the full suite with the engine order shuffled
+every round; each figure is the median of the 30 round medians. Lower is
+better for times, higher for rates.
 
-| Test | Kiri | Docker Desktop | OrbStack | Colima | Winner |
+| Test | Kiri | Docker Desktop | OrbStack | Colima | Leader |
 |---|---:|---:|---:|---:|---|
-| `docker run --rm` | **18.3 ms** | 178 ms | 279 ms | 152 ms | **Kiri**, 8.3x |
-| `docker exec` | **13.1 ms** | 47.7 ms | 32.5 ms | 36.8 ms | **Kiri**, 2.5x |
-| API container lifecycle | **2.5 ms** | 163 ms | 238 ms | 88 ms | **Kiri**, ~35x |
-| API exec | **0.4 ms** | 17.1 ms | 18.3 ms | 20.8 ms | **Kiri**, ~43x |
-| Build (3 layers, no cache) | **242 ms** | 527 ms | 1048 ms | 505 ms | **Kiri**, 2.1x |
-| Warm pull | **350 ms** | 2798 ms | 1569 ms | 2893 ms | **Kiri**, 4.5x |
-| Parallel starts | **176 /s** | 11.4 /s | 8.2 /s | 12.9 /s | **Kiri**, 13.7x |
-| Density | **20.7 /s** | 3.2 /s | 2.9 /s | 4.1 /s | **Kiri**, 5.0x |
-| stdout / stdin | **297 / 189** MB/s | 45 / 90 | 87 / 158 | 63 / 123 | **Kiri** |
-| Bind mount write / read | **2042** / 2497 MB/s | 1425 / 1354 | 1596 / 3240 | 1272 / **5235** | Kiri / Colima |
-| Volume write / read | **1974 / 23225**¹ MB/s | 1920 / 4097 | 1216 / 2692 | 1779 / 5391 | **Kiri** |
-| iperf3 single / 4 streams | **26.2** / 13.7 Gbit/s² | 1.1 / 1.6 | 24.0 / **17.7** | 2.4 / 2.5 | Kiri / OrbStack |
-| New HTTP connections | **2741 req/s**² | 865 | 2389 | 1484 | **Kiri**, 1.15x |
+| `docker run --rm alpine true` | **51.8 ms** | 139 ms | 205 ms | 165 ms | Kiri, 2.69x |
+| `docker exec` | **18.2 ms** | 39.9 ms | 32.4 ms | 36.4 ms | Kiri, 1.78x |
+| stdout, 200 MB out | **277 MB/s** | 128 MB/s | 96.2 MB/s | 69.9 MB/s | Kiri, 2.16x |
+| stdin, 200 MB in | **119 MB/s** | 102 MB/s | 113 MB/s | 102 MB/s | Kiri, 1.05x |
+| Build (3 steps, no cache) | 596 ms | **391 ms** | 762 ms | 474 ms | Docker Desktop, 1.21x |
+| Pull an image already present | **347 ms** | 1,504 ms | 2,064 ms | 3,431 ms | Kiri, 4.34x |
+| Parallel starts | **35.8 /s** | 14.7 /s | 9.60 /s | 11.9 /s | Kiri, 2.43x |
+| API: create, start, wait, delete | **2.73 ms** | 76.3 ms | 147 ms | 88.8 ms | Kiri, 27.97x |
+| API: exec | **0.60 ms** | 15.1 ms | 13.8 ms | 16.1 ms | Kiri, 23.03x |
+| Bind mount write, 1 GB | 1,625 MB/s | 1,481 MB/s | **1,768 MB/s** | 1,349 MB/s | OrbStack, 1.09x |
+| Bind mount read, 1 GB | **17,876 MB/s** | 2,560 MB/s | 3,829 MB/s | 2,172 MB/s | Kiri, 4.67x |
+| Volume write, 1 GB | **2,250 MB/s** | 1,873 MB/s | 1,971 MB/s | 1,358 MB/s | Kiri, 1.14x |
+| Volume read, 1 GB | **19,752 MB/s** | 5,841 MB/s | 4,065 MB/s | 4,622 MB/s | Kiri, 3.38x |
+| iperf3, 1 stream | **34.0 Gbit/s** | 1.62 Gbit/s | 33.5 Gbit/s | 2.36 Gbit/s | Kiri, 1.02x |
+| iperf3, 4 streams | 43.7 Gbit/s | 1.88 Gbit/s | **47.3 Gbit/s** | 2.39 Gbit/s | OrbStack, 1.08x |
+| New HTTP connections | 2,607 req/s | 1,574 req/s | **2,852 req/s** | 1,840 req/s | OrbStack, 1.09x |
+| Density, 20 containers | **19.1 /s** | 3.92 /s | 3.51 /s | 4.13 /s | Kiri, 4.63x |
 
-**Verdict:** at equal compute Kiri wins 15 of 17 tests, including every
-container-lifecycle test by 2x to 43x. OrbStack leads 4-stream published-port
-throughput, Colima leads bind-mount reads, Docker Desktop wins none.
-¹ Page-cache figure, not disk speed. ² From a second network-suite run; the
-4-stream test failed in the full run (see the comparison).
+**Verdict:** Kiri leads 13 of 17 tests, including every container lifecycle
+test in every round. Docker Desktop leads build, OrbStack leads bind mount
+writes, 4-stream throughput and new HTTP connections, each by 8 to 9 percent.
+Kiri's read figures mostly measure cache, not disk.
 
-- [Full comparison with p95s](docs/benchmarks/2026-11-03/comparison.md)
-- [**How we tested**](docs/benchmarks/2026-11-03/HOW-WE-TESTED.md): machine, the 2 CPU / 8 GB settings for each engine, commands
-- [PDF report](docs/benchmarks/2026-11-03/kiri-bench-macos-2026-11-03.pdf)
+- [Full comparison, with how steady each figure was](docs/benchmarks/2026-12-19/comparison.md)
+- [**How we tested**](docs/benchmarks/2026-12-19/HOW-WE-TESTED.md): machine, versions, settings, the series, and what went wrong
 
-### macOS — 2026-11-02
+### macOS, 2026-11-03
+
+One run on an M3 Max Mac with Kiri 0.1.13:
+[comparison](docs/benchmarks/2026-11-03/comparison.md),
+[how we tested](docs/benchmarks/2026-11-03/HOW-WE-TESTED.md),
+[PDF](docs/benchmarks/2026-11-03/kiri-bench-macos-2026-11-03.pdf).
+Its Colima bind mount figures, and those of 2026-11-02, measured Colima's VM
+disk instead of a folder shared with the Mac (suite versions before 1.2.0 put
+the folder where Colima does not share it); see the
+[correction](docs/benchmarks/2026-12-19/comparison.md#compared-with-earlier-results).
+
+### macOS, 2026-11-02
 
 The first equal-compute run, where Kiri won 11 of 16 tests and failed build
 and iperf3 because of the bug fixed above:

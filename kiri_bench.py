@@ -9,6 +9,7 @@ import json
 import math
 import os
 import platform
+import random
 import shlex
 import shutil
 import socket
@@ -20,7 +21,7 @@ import time
 import uuid
 from pathlib import Path
 
-VERSION = "1.1.0"
+VERSION = "1.2.0"
 SCHEMA_VERSION = 1
 ENGINES = {
     "kiri": ["docker", "--context", "kiri"],
@@ -393,17 +394,35 @@ def api_suite(ctx):
     ctx.measure("api.exec", exec_once, ctx.args.runs)
 
 
+def bind_parent(ctx):
+    """Where bind-mount test folders go. The home folder by default: every
+    desktop engine shares it with its VM, while some (Colima, Lima, Podman
+    machine) do not share the system temporary folder."""
+    parent = Path(os.path.expanduser(getattr(ctx.args, "bind_dir", None) or "~/.cache/kiri-bench"))
+    parent.mkdir(parents=True, exist_ok=True)
+    return str(parent)
+
+
 def storage_suite(ctx):
     ctx.pull(IMAGE)
     size = ctx.args.storage_mb
-    with tempfile.TemporaryDirectory(prefix="kiri-bench-bind-") as directory:
+    parent = bind_parent(ctx)
+    with tempfile.TemporaryDirectory(prefix="bind-", dir=parent) as directory:
         os.chmod(directory, 0o777)
         mount = f"{directory}:/d"
-        ctx.measure(
-            "storage.bind.write",
-            lambda _: ctx.call(["run", "--rm", "-v", mount, IMAGE, "dd", "if=/dev/zero", "of=/d/f", "bs=1M", f"count={size}", "conv=fsync"], timeout=300),
-            ctx.args.io_runs,
-        )
+        host_file = Path(directory) / "f"
+
+        def bind_write(_):
+            ctx.call(["run", "--rm", "-v", mount, IMAGE, "dd", "if=/dev/zero", "of=/d/f", "bs=1M", f"count={size}", "conv=fsync"], timeout=300)
+            # An engine that does not share this folder with its VM makes an
+            # empty folder of the same name inside the VM instead, and the
+            # test would measure the VM's own disk. Check the host has the file.
+            written = host_file.stat().st_size if host_file.exists() else 0
+            if written != size * 1024 * 1024:
+                raise RuntimeError(f"the bind mount did not reach the host: {redact_home(str(host_file))} has {written} bytes, expected {size * 1024 * 1024}; share this folder with the engine or pass --bind-dir")
+            return None
+
+        ctx.measure("storage.bind.write", bind_write, ctx.args.io_runs)
         for measurement in ctx.measurements:
             if measurement["name"] == "storage.bind.write":
                 measurement["value_unit"] = "MB/s"
@@ -654,6 +673,169 @@ def matrix_suite(args):
     return 1 if any(run["exit_code"] for run in runs) or not runs else 0
 
 
+def measurement_value(item):
+    """The number a test is judged by, and whether higher is better."""
+    value = item.get("value") or {}
+    if value.get("median") is not None:
+        return value["median"], item.get("value_unit", ""), True
+    if item["seconds"].get("median") is None:
+        return None, "ms", False
+    return item["seconds"]["median"] * 1000, "ms", False
+
+
+def percentile(values, fraction):
+    values = sorted(values)
+    position = (len(values) - 1) * fraction
+    low = int(position)
+    high = min(low + 1, len(values) - 1)
+    return values[low] + (values[high] - values[low]) * (position - low)
+
+
+def series_report(base, engines):
+    """Combine the rounds: per test and engine, the median of the round
+    medians with its 25th-75th percentile, and the rounds each engine won.
+    Only rounds in which every engine finished are counted."""
+    rounds = sorted(path for path in base.glob("round-*") if path.is_dir())
+    tests, units, wins, failures = {}, {}, {}, {engine: 0 for engine in engines}
+    complete = 0
+    for round_dir in rounds:
+        found = {}
+        for engine in engines:
+            path = round_dir / engine / "summary.json"
+            if path.exists():
+                summary = json.loads(path.read_text(encoding="utf-8"))
+                found[engine] = {item["name"]: item for item in summary["measurements"]}
+                failures[engine] += sum(item["failures"] for item in summary["measurements"])
+        if len(found) != len(engines):
+            continue
+        complete += 1
+        names = list(found[engines[0]])
+        for name in names:
+            values = {}
+            for engine in engines:
+                if name in found[engine]:
+                    value, unit, higher = measurement_value(found[engine][name])
+                    if value is not None:
+                        values[engine] = value
+                        units[name] = (unit, higher)
+            # A test counts in a round only when every engine measured it, so
+            # an engine whose run stopped early never hands the others a win.
+            if len(values) == len(engines):
+                for engine, value in values.items():
+                    tests.setdefault(name, {}).setdefault(engine, []).append(value)
+                higher = units[name][1]
+                best = (max if higher else min)(values, key=values.get)
+                wins.setdefault(name, {engine: 0 for engine in engines})[best] += 1
+    table = {}
+    for name, per_engine in tests.items():
+        unit, higher = units[name]
+        table[name] = {"unit": unit, "higher_is_better": higher, "rounds_won": wins.get(name, {}), "engines": {}}
+        for engine, values in per_engine.items():
+            table[name]["engines"][engine] = {
+                "median": statistics.median(values),
+                "p25": percentile(values, 0.25),
+                "p75": percentile(values, 0.75),
+                "rounds": len(values),
+            }
+    result = {"schema_version": SCHEMA_VERSION, "suite_version": VERSION, "engines": engines, "rounds_started": len(rounds), "rounds_complete": complete, "failed_samples": failures, "tests": table}
+    (base / "series.json").write_text(json.dumps(result, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+
+    def fmt(value):
+        return f"{value:.0f}" if value >= 100 else f"{value:.1f}" if value >= 10 else f"{value:.2f}"
+
+    lines = [
+        "# Runtime series report",
+        "",
+        f"{complete} complete rounds of {len(rounds)} started. Each cell is the median of the round medians, with the 25th to 75th percentile in brackets; the best engine is in bold. Rounds won counts the rounds in which that engine was best.",
+        "",
+        "| Test | " + " | ".join(engines) + " | Rounds won (" + " / ".join(engines) + ") |",
+        "|---|" + "---:|" * len(engines) + "---|",
+    ]
+    for name, row in table.items():
+        meds = {engine: cell["median"] for engine, cell in row["engines"].items()}
+        best = (max if row["higher_is_better"] else min)(meds, key=meds.get) if meds else None
+        cells = []
+        for engine in engines:
+            cell = row["engines"].get(engine)
+            if not cell:
+                cells.append("-")
+                continue
+            text = f"{fmt(cell['median'])} ({fmt(cell['p25'])}-{fmt(cell['p75'])})"
+            cells.append(f"**{text}**" if engine == best else text)
+        direction = ", higher is better" if row["higher_is_better"] else ""
+        lines.append(f"| {name} ({row['unit']}{direction}) | " + " | ".join(cells) + " | " + " / ".join(str(row["rounds_won"].get(engine, 0)) for engine in engines) + " |")
+    lines += ["", "Failed samples over all rounds: " + ", ".join(f"{engine} {count}" for engine, count in failures.items()) + ".", ""]
+    (base / "series.md").write_text("\n".join(lines), encoding="utf-8")
+    return result
+
+
+def run_hook(command, engine):
+    if not command:
+        return
+    env = dict(os.environ, KIRI_BENCH_ENGINE=engine)
+    result = subprocess.run(command.replace("{engine}", engine), shell=True, env=env, timeout=900, check=False)
+    if result.returncode:
+        print(f"[{engine}] hook exited {result.returncode}: {command}")
+
+
+def settle(limit, longest=300):
+    """Wait until the host's one-minute load average is below limit."""
+    if not limit or not hasattr(os, "getloadavg"):
+        return
+    waited = 0
+    while os.getloadavg()[0] >= limit and waited < longest:
+        time.sleep(5)
+        waited += 5
+
+
+def series_suite(args):
+    """Repeat the comparison over many rounds, shuffling the engine order in
+    every round so that no engine always runs first or last."""
+    if args.command:
+        raise SystemExit("--command applies to one engine; use --context engine=name for a series")
+    requested = args.engines.split(",") if args.engines else list(ENGINES)
+    unknown = [engine for engine in requested if engine not in ENGINES]
+    if unknown:
+        raise SystemExit(f"unknown engines: {', '.join(unknown)}")
+    contexts = {}
+    for pair in args.context or []:
+        engine, _, name = pair.partition("=")
+        if engine not in ENGINES or not name:
+            raise SystemExit(f"--context takes engine=docker-context, got {pair}")
+        contexts[engine] = name
+    if args.out:
+        base = Path(args.out).resolve()
+    else:
+        stamp = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+        base = Path("results") / f"{stamp}-series"
+    base.mkdir(parents=True, exist_ok=bool(args.out))
+    order_random = random.Random(args.seed)
+    for number in range(1, args.rounds + 1):
+        order = list(requested)
+        order_random.shuffle(order)
+        print(f"round {number}/{args.rounds}: {', '.join(order)}")
+        for engine in order:
+            out = base / f"round-{number:02d}" / engine
+            if out.exists():
+                continue  # finished in an earlier, interrupted series
+            run_hook(args.before, engine)
+            settle(args.settle_load)
+            command = ["docker", "--context", contexts[engine]] if engine in contexts else list(ENGINES[engine])
+            check = subprocess.run(command + ["version"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30, check=False) if shutil.which(command[0]) else None
+            if not check or check.returncode:
+                print(f"[{engine}] skipped (engine is not running)")
+            else:
+                args.engine = engine
+                args.out = str(out)
+                args.command = shlex.join(command) if engine in contexts else None
+                run_suite(args)
+                args.command = None
+            run_hook(args.after, engine)
+    result = series_report(base, requested)
+    print(f"Series results: {base} ({result['rounds_complete']} complete rounds)")
+    return 0 if result["rounds_complete"] else 1
+
+
 def doctor(args):
     ctx = RunContext(args)
     print(f"Suite: {VERSION}")
@@ -707,7 +889,7 @@ def parser():
     root = argparse.ArgumentParser(description=__doc__)
     root.add_argument("--version", action="version", version=VERSION)
     sub = root.add_subparsers(dest="action", required=True)
-    for name in ["doctor", "run", "matrix"]:
+    for name in ["doctor", "run", "matrix", "series"]:
         p = sub.add_parser(name)
         p.add_argument("--engine", choices=ENGINES, default="kiri")
         p.add_argument("--command", help="custom Docker-compatible command, quoted")
@@ -729,8 +911,16 @@ def parser():
         p.add_argument("--http-requests", type=int, default=200)
         p.add_argument("--density", type=int, default=20)
         p.add_argument("--socket", help="Docker API Unix socket")
+        p.add_argument("--bind-dir", help="host folder for bind-mount tests (default ~/.cache/kiri-bench; it must be shared with the engine)")
         p.add_argument("--keep", action="store_true", help="keep test resources for debugging")
-        p.set_defaults(func=run_suite if name == "run" else matrix_suite)
+        if name == "series":
+            p.add_argument("--rounds", type=int, default=30)
+            p.add_argument("--seed", type=int, help="seed for the engine order, to repeat a series exactly")
+            p.add_argument("--settle-load", type=float, default=0, help="before each engine, wait (up to 5 minutes) until the one-minute load average is below this")
+            p.add_argument("--before", help="shell command run before each engine; {engine} is replaced, e.g. a script that starts it and stops the others")
+            p.add_argument("--after", help="shell command run after each engine; {engine} is replaced")
+            p.add_argument("--context", action="append", help="engine=docker-context, to measure an engine through another context")
+        p.set_defaults(func={"run": run_suite, "matrix": matrix_suite, "series": series_suite}[name])
     sub.add_parser("list").set_defaults(func=lambda _: list_items())
     report = sub.add_parser("report")
     report.add_argument("directory")
@@ -755,7 +945,7 @@ def list_items():
 
 def main(argv=None):
     args = parser().parse_args(argv)
-    if args.action in ["run", "matrix"]:
+    if args.action in ["run", "matrix", "series"]:
         args.suite = [s.strip() for s in args.suite.split(",") if s.strip()]
         unknown = set(args.suite) - set(SUITES)
         if unknown:
